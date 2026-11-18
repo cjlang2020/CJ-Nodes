@@ -110,6 +110,16 @@ app.registerExtension({
                     }
                 };
 
+                // 把 crop_data（截图引用 + 视角）下发给面板。
+                // 注意：DRAW_CANVAS_READY 可能早于 widgets_values 应用（见 AGENTS.md），
+                // 所以 onConfigure 里也要再补一次，否则重开工作流视角回不到上次的位置。
+                const syncCropDataToIframe = () => {
+                    if (!this._iframeReady || !this.iframe || !this.iframe.contentWindow) return;
+                    const raw = cropDataWidget ? cropDataWidget.value : node.cropData;
+                    if (!raw || raw === "empty") return;
+                    this.iframe.contentWindow.postMessage({ type: 'SET_CROP_DATA', data: raw }, '*');
+                };
+
                 const handleMessage = (e) => {
                     if (e.source !== iframe.contentWindow) return;
                     const data = e.data;
@@ -119,12 +129,8 @@ app.registerExtension({
                             const w = this.widthWidget?.value || 1024;
                             const h = this.heightWidget?.value || 512;
                             iframe.contentWindow.postMessage({type: 'SET_OUTPUT_SIZE', width: w, height: h}, '*');
-                            if (node.cropData && node.cropData !== "empty") {
-                                iframe.contentWindow.postMessage({
-                                    type: 'SET_CROP_DATA',
-                                    data: node.cropData,
-                                }, '*');
-                            }
+                            syncCropDataToIframe();
+                            setTimeout(syncCropDataToIframe, 300);
                             if (this._pendingInputImage) {
                                 iframe.contentWindow.postMessage({
                                     type: 'SET_PANORAMA',
@@ -157,6 +163,16 @@ app.registerExtension({
                     window.removeEventListener('message', handleMessage);
                     if (this._resizeObserver) this._resizeObserver.disconnect();
                     if (origOnRemoved) origOnRemoved.apply(this, arguments);
+                };
+
+                // 工作流加载后 widgets_values 才就位：再同步一次视角（iframe 若未就绪，READY 分支会兜）
+                const origOnConfigure = this.onConfigure;
+                this.onConfigure = function() {
+                    const r = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
+                    if (cropDataWidget) node.cropData = cropDataWidget.value;
+                    syncCropDataToIframe();
+                    setTimeout(syncCropDataToIframe, 500);
+                    return r;
                 };
 
                 const origOnExecuted = this.onExecuted;

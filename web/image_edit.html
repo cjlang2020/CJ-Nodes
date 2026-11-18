@@ -334,6 +334,12 @@
             // 裁剪状态
             cropX1: 0, cropY1: 0, cropX2: 0, cropY2: 0,
             isCropSelected: false, // 是否选择了裁剪区域
+            // 累计裁剪偏移（当前画面相对裁剪链起点原图的 x/y）+ 该原图尺寸，供后端输出裁剪坐标
+            cropOffsetX: 0,
+            cropOffsetY: 0,
+            srcW: 512,
+            srcH: 512,
+            pendingCropMeta: null, // 工作流重载时从 payload 带回的裁剪坐标（待画布尺寸匹配后应用）
             // 画笔状态
             drawColor: '#000000',
             drawHue: 0,
@@ -416,6 +422,11 @@
             state.canvas.height = h;
             state.canvasW = w;
             state.canvasH = h;
+            // 画布重建（尺寸变化会等比缩放现有内容）后，旧的裁剪累计坐标不再成立 → 重新计数
+            state.srcW = w;
+            state.srcH = h;
+            state.cropOffsetX = 0;
+            state.cropOffsetY = 0;
             // 如果是第一次初始化或明确要求保存，保存初始尺寸
             if (saveInitial) {
                 state.initialW = w;
@@ -543,7 +554,9 @@ state.canvas.style.width = dispW + 'px';
                 state.undoStack.push({
                     imageData: imageData,
                     width: state.canvasW,
-                    height: state.canvasH
+                    height: state.canvasH,
+                    cropOffsetX: state.cropOffsetX,
+                    cropOffsetY: state.cropOffsetY
                 });
                 if (state.undoStack.length > state.maxUndo) {
                     state.undoStack.shift();
@@ -587,6 +600,10 @@ state.canvas.style.width = dispW + 'px';
                     state.originalImage.src = blankCanvas.toDataURL();
                 }
             }
+
+            // 回滚裁剪累计偏移（快照时的画面在原图中的位置）
+            if (entry.cropOffsetX !== undefined) state.cropOffsetX = entry.cropOffsetX;
+            if (entry.cropOffsetY !== undefined) state.cropOffsetY = entry.cropOffsetY;
 
             state.ctx.putImageData(entry.imageData, 0, 0);
             // 同步临时数据（模糊/液化依赖）
@@ -758,6 +775,7 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
                 state.isUploaded = true;
                 state.cropWidth = img.width;
                 state.cropHeight = img.height;
+                applyCropMeta();   // 恢复上次保存的裁剪偏移，不让第一次新改动把 crop_x 归零
                 state.restored = true;
                 state.readyForPush = true;
                 // 只同步尺寸，不回传画布数据（避免无改动重复上传）
@@ -772,13 +790,33 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
             img.src = url;
         }
 
+        // ==============================================
+        // 应用 payload 带回的裁剪元信息（仅当当前画布就是那一版裁剪结果时）
+        // ==============================================
+        function applyCropMeta() {
+            const m = state.pendingCropMeta;
+            if (!m) return;
+            if (m.cropWidth !== state.canvasW || m.cropHeight !== state.canvasH) return;
+            state.cropOffsetX = m.cropX;
+            state.cropOffsetY = m.cropY;
+            state.srcW = m.sourceWidth || m.cropWidth;
+            state.srcH = m.sourceHeight || m.cropHeight;
+            state.pendingCropMeta = null;
+        }
+
         function sendToParent(shouldUpdateSize = false) {
             if (!state.readyForPush) return;
             state.finalImageBase64 = getCanvasBase64();
             const sendData = {
                 final_image_base64: state.finalImageBase64,
+                // 裁剪矩形：x/y 为相对原图的累计偏移，width/height 为当前画布尺寸
+                crop_x: state.cropOffsetX,
+                crop_y: state.cropOffsetY,
                 crop_width: state.canvasW,
-                crop_height: state.canvasH
+                crop_height: state.canvasH,
+                // 裁剪链起点（上传的原图 / 初始画布）尺寸，供后端算归一化比例
+                source_width: state.srcW,
+                source_height: state.srcH
             };
             try {
                 window.parent.postMessage({
@@ -799,6 +837,27 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
         }
 
         // ==============================================
+        // 当前裁剪框 → 画布像素矩形（带夹取 + 最小 10px），execCrop 与实时读数共用
+        // ==============================================
+        function currentCropRect() {
+            const x1 = Math.max(0, Math.min(state.canvasW, state.cropX1));
+            const y1 = Math.max(0, Math.min(state.canvasH, state.cropY1));
+            const x2 = Math.max(x1 + 10, Math.min(state.canvasW, state.cropX2));
+            const y2 = Math.max(y1 + 10, Math.min(state.canvasH, state.cropY2));
+            return { x1, y1, x2, y2 };
+        }
+
+        // 拖拽时实时上报裁剪区域（含相对原图的累计偏移）
+        function updateCropStatus() {
+            if (!state.isCropSelected) return;
+            const r = currentCropRect();
+            setStatus('✂️ 裁剪区域: x=' + r.x1 + ' y=' + r.y1
+                + ' w=' + (r.x2 - r.x1) + ' h=' + (r.y2 - r.y1)
+                + ' | 相对原图 x=' + (state.cropOffsetX + r.x1) + ' y=' + (state.cropOffsetY + r.y1)
+                + ' (' + state.srcW + 'x' + state.srcH + ')');
+        }
+
+        // ==============================================
         // 裁剪执行：裁剪Canvas并更新为裁剪后的图片（点击应用后执行）
         // ==============================================
         function execCrop() {
@@ -806,10 +865,11 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
             liquifyEndStroke();
             saveCanvasState();
             // 保证裁剪区域有效（最小10px，避免空裁剪）
-            const x1 = Math.max(0, Math.min(state.canvasW, state.cropX1));
-            const y1 = Math.max(0, Math.min(state.canvasH, state.cropY1));
-            const x2 = Math.max(x1 + 10, Math.min(state.canvasW, state.cropX2));
-            const y2 = Math.max(y1 + 10, Math.min(state.canvasH, state.cropY2));
+            const { x1, y1, x2, y2 } = currentCropRect();
+
+            // 累计到「相对原图」的裁剪矩形（多次裁剪会叠加偏移，srcW/srcH 保持不变）
+            state.cropOffsetX += x1;
+            state.cropOffsetY += y1;
 
             // 获取裁剪区域的图片数据
             const cropImageData = state.ctx.getImageData(x1, y1, x2 - x1, y2 - y1);
@@ -848,7 +908,9 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
             if (state.undoBtn) state.undoBtn.disabled = true;
             // 发送裁剪后数据到后端
             sendToParent(true);
-            setStatus('✅ 裁剪完成 | 新尺寸: ' + state.cropWidth + 'x' + state.cropHeight);
+            setStatus('✅ 裁剪完成 | 区域: x=' + state.cropOffsetX + ' y=' + state.cropOffsetY
+                + ' w=' + state.cropWidth + ' h=' + state.cropHeight
+                + ' | 原图: ' + state.srcW + 'x' + state.srcH);
         }
 
         // ==============================================
@@ -867,6 +929,12 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
             state.tempImageData = null;
             state.cropWidth = state.canvasW;
             state.cropHeight = state.canvasH;
+            // 画面不再是原图的一部分 → 裁剪链重新从当前尺寸起算
+            state.srcW = state.canvasW;
+            state.srcH = state.canvasH;
+            state.cropOffsetX = 0;
+            state.cropOffsetY = 0;
+            state.pendingCropMeta = null;
 
             // 创建新的空白背景图片用于橡皮擦
             const blankCanvas = document.createElement('canvas');
@@ -1688,6 +1756,7 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
                     case 'crop':
                         state.cropX2 = x; state.cropY2 = y;
                         updateCropRect(); // 实时更新裁剪框
+                        updateCropStatus(); // 实时显示裁剪坐标/尺寸
                         break;
                     case 'draw':
                         // 中点二次贝塞尔平滑：曲线经过每对相邻点的中点，消除折线感
@@ -1744,6 +1813,7 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
                         state.cropX2 = x; state.cropY2 = y;
                         state.isCropSelected = true;
                         updateCropRect();
+                        updateCropStatus();
                         break;
                     case 'draw':
                         saveCanvasState();
@@ -1926,6 +1996,18 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
                 if (e.data.type === 'INIT_CANVAS') {
                     const w = e.data.width || 512;
                     const h = e.data.height || 512;
+                    // initCanvas 会把裁剪偏移归零，先把旧 payload 的坐标暂存
+                    const cx = parseInt(e.data.crop_x, 10);
+                    const cy = parseInt(e.data.crop_y, 10);
+                    const cw = parseInt(e.data.crop_width, 10);
+                    const ch = parseInt(e.data.crop_height, 10);
+                    if ([cx, cy, cw, ch].every(Number.isFinite)) {
+                        state.pendingCropMeta = {
+                            cropX: cx, cropY: cy, cropWidth: cw, cropHeight: ch,
+                            sourceWidth: parseInt(e.data.source_width, 10) || cw,
+                            sourceHeight: parseInt(e.data.source_height, 10) || ch,
+                        };
+                    }
                     if (!state.canvasInitialized) {
                         // 首次初始化：不保留画布内容（此刻只有空白），否则 initCanvas 里的异步
                         // 回写会晚于服务器图恢复，把恢复出来的图又刷成白板（并覆盖上传）
@@ -1945,6 +2027,7 @@ state.cropRect.style.left = Math.min(x1, x2) + 'px';
                     if (e.data.data_ready && !e.data.image_url) {
                         state.readyForPush = true;
                     }
+                    applyCropMeta();
                 } else if (e.data.type === 'RESIZE_CANVAS') {
                     state.toolbarHeight = document.getElementById('main-toolbar').offsetHeight;
                     updateCanvasScale();

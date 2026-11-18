@@ -110,12 +110,23 @@ app.registerExtension({
                 // 所以两处都尝试下发；dataReady=父窗口确认节点数据已应用完，iframe 据此才允许回写
                 this.sendInitCanvas = function(dataReady) {
                     if (!this._drawCanvasReady || !iframe.contentWindow) return;
+                    // 把已保存的裁剪坐标一并下发，面板重载后不会因为一次新编辑就把 crop_x 归零
+                    let crop = {};
+                    try {
+                        const payload = JSON.parse(drawDataWidget?.value || '{}') || {};
+                        crop = {
+                            crop_x: payload.crop_x, crop_y: payload.crop_y,
+                            crop_width: payload.crop_width, crop_height: payload.crop_height,
+                            source_width: payload.source_width, source_height: payload.source_height,
+                        };
+                    } catch (err) { /* 旧 payload 无裁剪字段，面板会用默认值 */ }
                     iframe.contentWindow.postMessage({
                         type: 'INIT_CANVAS',
                         width: this.widthWidget?.value || 512,
                         height: this.heightWidget?.value || 512,
                         image_url: canvasStore.imageUrl("final_image", "final_image_base64"),
                         data_ready: !!dataReady,
+                        ...crop,
                     }, '*');
                 };
                 const origOnConfigure = this.onConfigure;

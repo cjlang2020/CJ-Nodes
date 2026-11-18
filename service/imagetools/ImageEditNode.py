@@ -27,6 +27,53 @@ def _resolve_canvas_file(rel_path):
     return path
 
 
+def _to_int(value, default=0):
+    """前端 payload 里的数值字段容错转换（None / 空串 / 浮点字符串都能吃）"""
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_crop(data, canvas_width, canvas_height):
+    """
+    从前端 payload 解析裁剪区域（相对原图的像素矩形）。
+    前端字段：crop_x / crop_y = 累计裁剪偏移，crop_width / crop_height = 当前画布（裁剪后）尺寸，
+    source_width / source_height = 裁剪链起点（上传图 / 初始画布）尺寸。
+    旧工作流没有这些字段时，回退为「整幅画面即裁剪区域」。
+    """
+    src_w = _to_int(data.get("source_width"), canvas_width) or canvas_width
+    src_h = _to_int(data.get("source_height"), canvas_height) or canvas_height
+    # 裁剪尺寸以真实输出的图片为准（面板里两者恒等；旧 payload 不一致时不拿它骗下游）
+    w = max(1, canvas_width)
+    h = max(1, canvas_height)
+    src_w = max(src_w, w)
+    src_h = max(src_h, h)
+    # 偏移夹取，保证矩形始终落在原图内
+    x = max(0, min(_to_int(data.get("crop_x"), 0), src_w - w))
+    y = max(0, min(_to_int(data.get("crop_y"), 0), src_h - h))
+    cropped = not (x == 0 and y == 0 and w == src_w and h == src_h)
+    crop_info = {
+        "x": x,
+        "y": y,
+        "width": w,
+        "height": h,
+        "x1": x,
+        "y1": y,
+        "x2": x + w,
+        "y2": y + h,
+        "source_width": src_w,
+        "source_height": src_h,
+        # 归一化比例（0~1），便于下游按相对坐标二次利用
+        "rel_x": round(x / src_w, 6) if src_w else 0,
+        "rel_y": round(y / src_h, 6) if src_h else 0,
+        "rel_w": round(w / src_w, 6) if src_w else 0,
+        "rel_h": round(h / src_h, 6) if src_h else 0,
+        "cropped": cropped,
+    }
+    return x, y, w, h, src_w, src_h, crop_info
+
+
 def _payload_image(data, file_key, b64_key):
     """优先读取上传的画布文件，旧工作流内嵌的 base64 仍然兼容"""
     rel_path = data.get(file_key)
@@ -52,18 +99,20 @@ class ImageEditNode:
             }
         }
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("edited_image",)
+    RETURN_TYPES = ("IMAGE", "INT", "INT", "INT", "INT", "INT", "INT", "STRING")
+    RETURN_NAMES = ("edited_image", "crop_x", "crop_y", "crop_width", "crop_height",
+                    "source_width", "source_height", "crop_info")
     FUNCTION = "process_edit"
     CATEGORY = "luy/图片处理"
 
     def process_edit(self, canvas_width, canvas_height, edit_data="empty"):
         """
-        处理前端编辑后的最终Base64图片
+        处理前端编辑后的最终Base64图片，并输出面板上裁剪区域的 x/y/width/height
         """
         try:
             # 初始化默认纯白画布
             final_img = Image.new("RGB", (canvas_width, canvas_height), (255, 255, 255))
+            data = {}
 
             # 解析编辑数据
             if edit_data != "empty" and edit_data.strip():
@@ -81,6 +130,13 @@ class ImageEditNode:
                 except Exception as e:
                     logger.error(f"编辑数据解析失败: {str(e)}")
                     final_img = Image.new("RGB", (canvas_width, canvas_height), (255, 255, 255))
+                    data = {}
+
+            # 裁剪区域（相对原图）：以实际输出的图片尺寸为裁剪结果尺寸，避免 payload 与图不一致
+            crop_x, crop_y, crop_w, crop_h, src_w, src_h, crop_info = _parse_crop(
+                data, final_img.width, final_img.height)
+            crop_info["output_width"] = final_img.width
+            crop_info["output_height"] = final_img.height
 
             # 统一张量转换逻辑（兼容所有图片格式，和ComfyUI原生格式一致）
             image_np = np.array(final_img)
@@ -96,15 +152,23 @@ class ImageEditNode:
             # 增加批次维度（ComfyUI标准格式：[B, H, W, C]）
             image_tensor = torch.from_numpy(image_np).unsqueeze(0)
 
-            logger.info(f"图片编辑完成，输出张量维度: {image_tensor.shape}")
-            return (image_tensor,)
+            logger.info(
+                f"图片编辑完成，输出张量维度: {image_tensor.shape} | "
+                f"裁剪区域: x={crop_x} y={crop_y} w={crop_w} h={crop_h} "
+                f"(原图 {src_w}x{src_h})"
+            )
+            return (image_tensor, crop_x, crop_y, crop_w, crop_h, src_w, src_h,
+                    json.dumps(crop_info, ensure_ascii=False))
 
         except Exception as e:
             # 异常返回红色错误图
             logger.error(f"图片处理总异常: {str(e)}")
             error_image = torch.ones((1, 200, 200, 3), dtype=torch.float32)
             error_image[0, :, :, 1:] = 0  # 纯红背景
-            return (error_image,)
+            fallback_info = json.dumps(
+                {"x": 0, "y": 0, "width": 0, "height": 0, "cropped": False, "error": str(e)},
+                ensure_ascii=False)
+            return (error_image, 0, 0, 0, 0, 0, 0, fallback_info)
 
 class DrawPhotoNode:
     @classmethod

@@ -78,13 +78,16 @@ CJ-Nodes/
 | LoadImageUtils / ShowCanvasImage / LuyLoadImageBatch / FolderSelectNode | 加载图片/画布显示/批量加载/选文件夹 | LoadImageUtils.py |
 | MaskedImage2Png / ExtractMaskRegion / CompositeRepaintedImage / MaskColorFill / DrawImageBbox | 遮罩转 PNG/区域提取/合成/填充/Bbox 绘制 | MaskedImage2Png.py |
 | ImageCropSquare / ImageMerge / ImageGridCrop / VR360Crop | 方形裁剪/合并/网格裁切/全景裁剪 | 同名文件 |
-| ImageEditNode / DrawPhotoNode / ImageDesign | AI 图片编辑/绘画/设计（web UI 联动） | ImageEditNode.py |
+| ImageTileSplit / ImageTileMerge | 分块裁切 / 分块合并（超大图分块放大：8 倍数对齐的最少浪费网格 + 权重归一化羽化） | ImageTileSplit.py / ImageTileMerge.py（算法在共享的 tile_utils.py） |
+| ImageRegionPaste | 区域贴回（羽化）：大图 + 截取小图 + x/y/width/height + feather → 精准盖回原位，输出尺寸=图1，另出 paste_mask；与 ImageEditNode 的 crop_* 输出成对 | ImageRegionPaste.py |
+| ImageEditNode / DrawPhotoNode / ImageDesign | AI 图片编辑/绘画/设计（web UI 联动）。ImageEditNode 额外输出面板裁剪框：crop_x / crop_y / crop_width / crop_height / source_width / source_height（INT）+ crop_info（JSON，含 x1y1x2y2 与 rel_* 归一化比例、cropped 标志） | ImageEditNode.py |
 | LuySaveImage / SavePNGZIP_and_Preview_RGBA_AnimatedWEBP | 保存图片 / RGBA 图层转视频 | SaveImage.py / RGBA_save_tools.py |
 | VideoRotate90 / VideoRotate90Alt | 视频旋转 90°（PIL / 张量两版） | VideoRotate90.py |
 | **Latent** service/latenttools/ | | |
 | LuyEmptyLatentImage / LuyLoadLatent / LuySaveLatent | 空 Latent / 加载 / 保存 | LatentUtils.py |
 | SigmasDefinition | 自定义 Sigmas | SigmasNode.py |
 | Krea2StyleSemanticConditioningImproved | Krea2 风格语义条件 | Krea2StyleUtils.py |
+| LuyQwen21MultiRefEncode | Qwen Image 2.1 多图条件（reference_latents 插入 image_slots，5 图，image1 必需 + image2~5 可选，无 LLM 生成） | latenttools/LuyQwen21MultiRefEncode.py |
 | **镜头控制 / 视频生成** | | |
 | QwenPlus/QwenLora/Flux2Lora MultiangleCameraNode / QwenMultiangleLightningNode | 千问/Flux2 镜头视角与光照 prompt 生成（web UI 联动） | QwenMultiangleCameraNode.py |
 | QwenEditAddLlamaTemplate | 千问编码器（Llama 模板） | QwenEditAddLlamaTemplate.py |
@@ -214,7 +217,10 @@ Object.assign(w.options, { getMinHeight: () => h, getMaxHeight: () => h, getHeig
 - **不要把画布 base64 塞进 widget**：工作流/草稿会把整份 JSON 存进前端 `localStorage`（实测可写上限 ~4MB），超限后 `saveDraft` 失败并 `markStorageUnavailable()` **锁死整个页面会话的草稿保存** → 反复弹“保存工作流草稿失败”，此后连小工作流也存不上（诊断特征：弹窗期间 draft 相关 `localStorage.setItem` 调用数为 **0**）。
 - **正确做法**（与核心 LoadImage / Painter 同款）：`POST /api/upload/image`（`type=input`、`subfolder=cj_canvas`、`overwrite=true`）先落盘，widget 只存 `cj_canvas/cj_canvas_<token>.png` 引用。共享实现 `web/js/canvas_upload.js` 的 `createCanvasStore()`；文件在 `ComfyUI/input/cj_canvas/`，每实例一个、改动原地覆盖（删节点不自动删文件）。
 - 后端读回：`ImageEditNode.py` 的 `_resolve_canvas_file()`（`folder_paths.get_directory_by_type('input')` + `commonpath` 包含校验，`..` 直接拒）+ `_payload_image()`（优先文件名，旧 `*_base64` 仍兼容）；`VR360Crop.py` 同款（`_resolve_input_file()`，读 `image_file`，兼容旧 `image_base64`）。
+- **VR360Crop 的输出来源不等于面板截图**：连了上游 `image` 时，后端按 `crop_data.view`（面板上报的 `yaw_rad/pitch_rad/fov_deg`）用 `_equirect_view()` 对输入图直接做等距柱状投影（映射同 three.js `SphereGeometry` + `Camera(rotation.order='YXZ')`，`half_h = tan(fov/2)×(out_w/out_h)`），**当轮生效**；只有没连图时才回退到 `image_file` 截图。别再让输出依赖面板截图——浏览器渲染 → `CJ-Nodes/api` 上传 → 下一轮才进 `crop_data`，表现就是“上游传了图毫无反应”。同理：**任何“浏览器截屏当输出”的节点都有一轮延迟**。
+- 面板侧配合：`sendCapture()` 每次都带 `view`；`SET_CROP_DATA` 只恢复视角、不重新截图（否则一加载就把服务器上的图覆盖掉）；`SET_PANORAMA` 按 b64 去重（同一张上游图每次执行都会重发，不去重就每轮白截一次图 + 白传一次）。
 - **DOM widget 会重复序列化**：`addDOMWidget` 的 value 同样进 `widgets_values`（面板数据常与隐藏 widget 重复一份，白白翻倍）→ 加 `widget.serialize = false; widget.options.serialize = false;`。LiteGraph 存取两侧都跳过 `serialize === false`（旧工作流安全），但**该 widget 必须是最后一个**，否则位置会错位。另：DOM widget 的 `setValue` 会回写隐藏 widget（`drawDataWidget.value = v`），所以父窗口别给 DOM widget 赋 base64（会瞬间写进工作流，草稿仍有配额风险）。
+- **裁剪坐标回传（仅图片编辑节点）**：`image_edit.html` 的 `state.cropOffsetX/Y`（= 多次裁剪累加的偏移）+ `state.srcW/srcH`（= 裁剪链起点：上传图 / 初始画布尺寸）随 payload 以 `crop_x/crop_y/source_width/source_height` 上报，后端 `_parse_crop()` 夹取后输出。注意语义：**坐标永远相对“原图”，不是相对当前画布**；`initCanvas`（上传图片 / 服务器恢复 / 改画布尺寸 widget / 重置）会归零重算，`execClear` 同时把 src 改为当前尺寸；撤销靠 `undoStack` 快照里的偏移回滚。重载工作流时 `image_edit.js` 的 `sendInitCanvas` 会把旧 payload 的裁剪字段下发，面板用 `pendingCropMeta` + 尺寸比对（`crop_width === canvasW`）在 `applyCropMeta()` 里接回来，否则用户改一笔就会把 crop_x 抹成 0。
 - **两个前端时序**：`graphToPrompt` 会 `await widget.serializeValue`（排队执行前强制落盘），而工作流保存/草稿走**同步** `widget.value` → base64 必须在 `push()` 里同步剔除，不能等异步上传完成；`DRAW_CANVAS_READY` 可能早于 `widgets_values` 应用 → 父窗口在 `onConfigure` 也要下发 INIT（新建节点用 500ms 兜底）。
 - iframe 用 `state.readyForPush` 门控回写；**首次 INIT 必须不保留内容**（`initCanvas(w, h, true, false)`），否则 `initCanvas` 保留分支里的异步回写会晚于“从服务器恢复”，把空白画布推上去并**覆盖服务器上的图**。
 
@@ -244,6 +250,7 @@ Object.assign(w.options, { getMinHeight: () => h, getMaxHeight: () => h, getHeig
 - `aitools_base.py` 顶层 `from llama_cpp import Llama`，该目录下任何文件被加载都会触发此导入——环境缺依赖时该域节点全部加载失败但不影响其他节点。
 - LLM 模型放 `models/LLM/`（代码通过 `folder_paths.folder_names_and_paths["LLM"]` 动态注册目录），支持 gguf。
 - 同一功能常有"双版本"（如 VideoRotate90 PIL 版 / Alt 张量版），修改时确认改的是哪一个，两者在 nodes.py 显示名已区分。
+- **分块放大（ImageTileSplit → ImageTileMerge）三条铁律**：① 块必须用 **batch** 传（不用 `OUTPUT_IS_LIST`，否则下游整链每块跑一遍、合并节点拿不到全量块）；② 合成必须是**权重归一化平均**（`Σw·t / Σw`，各轴互补 → 各块权重和恒为 1），**不是 alpha 叠加**（over 依赖叠加顺序，四块交汇处会出方块）；③ 放大倍数从数据反推（`out_tile_h / tile_h`），不写死 4，并校验 batch 数 == `tiles_per_image × 图数`。放大链必须纯等比缩放，中间有 resize/crop 就会对不齐。
 - nodes.py 加载失败仅打印日志，节点"消失"先查启动日志，再查 CUSTOM_DISPLAY_NAMES 是否漏登记；若只挂一个功能域，优先怀疑该域 base 文件（如 llama-cpp/base.py、aitools/aitools_base.py）的顶层 import 被依赖升级破坏。
 - 前端 JS 引用 ComfyUI 内部模块用相对路径 `../../../../scripts/app.js`，目录层级不能变。
 - **内嵌 DOM 面板高度**：`addDOMWidget` 的 widget **千万别加 `computeSize`**（会被当固定高度、拿不到弹性空间，表现为“节点拉高面板不动”）→ 见「内嵌 DOM 面板高度跟随节点」。

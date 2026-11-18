@@ -147,6 +147,7 @@
         let fov = 75;
         const minFov = 20, maxFov = 120;
         let outputWidth = 1024, outputHeight = 512;
+        let lastPanoramaKey = null;
 
         const uploadOverlay = document.getElementById('upload-overlay');
         const uploadArea = document.getElementById('upload-area');
@@ -207,7 +208,7 @@
             renderer.render(scene, camera);
         }
 
-        function loadPanoramaFromDataURL(dataURL) {
+        function loadPanoramaFromDataURL(dataURL, skipCapture = false) {
             const img = new Image();
             img.onload = () => {
                 const texture = new THREE.Texture(img);
@@ -218,7 +219,7 @@
                 hasPanorama = true;
                 hideUpload();
                 renderer.render(scene, camera);
-                setTimeout(sendCapture, 300);
+                if (!skipCapture) setTimeout(sendCapture, 300);
             };
             img.src = dataURL;
         }
@@ -278,13 +279,29 @@
             return dataURL;
         }
 
+        // 视角（弧度/角度）随截图一起上报：连接了上游图片时，后端直接用这份视角
+        // 在服务端重投影，不再依赖这张截图（否则永远慢一轮）
+        function currentView() {
+            return { yaw_rad: rotX, pitch_rad: rotY, fov_deg: fov };
+        }
+
+        function applyView(view) {
+            if (!view || typeof view !== 'object') return;
+            if (typeof view.yaw_rad === 'number' && isFinite(view.yaw_rad)) rotX = view.yaw_rad;
+            if (typeof view.pitch_rad === 'number' && isFinite(view.pitch_rad)) rotY = view.pitch_rad;
+            if (typeof view.fov_deg === 'number' && isFinite(view.fov_deg)) {
+                fov = Math.max(minFov, Math.min(maxFov, view.fov_deg));
+            }
+            updateAngleDisplay();
+        }
+
         function sendCapture() {
             if (!hasPanorama) return;
             const dataURL = captureViewport(outputWidth, outputHeight);
             if (!dataURL) return;
             const b64 = dataURL.split(',')[1];
             if (!b64 || b64.length < 100) return;
-            const cropObj = JSON.stringify({ image_base64: dataURL });
+            const cropObj = JSON.stringify({ image_base64: dataURL, view: currentView() });
             statusDisplay.textContent = '✅ 已发送';
             setTimeout(() => { statusDisplay.textContent = ''; }, 1500);
             sendToParent({ type: 'CROP_DATA_UPDATE', data: cropObj });
@@ -352,9 +369,21 @@
             if (!data || !data.type) return;
             switch (data.type) {
                 case 'SET_PANORAMA':
-                    if (data.data && data.data.length > 0)
+                    // 同一个上游图片每次执行都会重发：内容没变就别重载（否则每次执行都白截一次图）
+                    if (data.data && data.data.length > 0 && data.data !== lastPanoramaKey) {
+                        lastPanoramaKey = data.data;
                         loadPanoramaFromDataURL('data:image/png;base64,' + data.data);
+                    }
                     break;
+                case 'SET_CROP_DATA': {
+                    // 重开工作流时把上次的视角恢复回来（不重新截图，避免一加载就把图覆盖掉）
+                    let payload = data.data;
+                    if (typeof payload === 'string') {
+                        try { payload = JSON.parse(payload); } catch (e) { payload = null; }
+                    }
+                    if (payload && typeof payload === 'object') applyView(payload.view);
+                    break;
+                }
                 case 'SET_OUTPUT_SIZE':
                 case 'INIT_CANVAS':
                     if (data.width) outputWidth = data.width;

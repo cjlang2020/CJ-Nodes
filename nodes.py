@@ -85,6 +85,7 @@ CUSTOM_DISPLAY_NAMES = {
     "EditRegionNode": "Luy-图片区域编辑提示词",
     "ImageMerge": "Luy-图片合并",
     "Krea2StyleSemanticConditioningImproved": "Luy-Krea2风格语义条件（改进版）",
+    "LuyQwen21MultiRefEncode": "Luy-Qwen2.1多图条件（latent 插槽）",
     "LocateAnythingNode": "Luy-LocateAnything 目标检测",
     "LocateAnythingCropNode": "Luy-LocateAnything 裁剪提取",
     "CJYuE2ModelLoader": "Luy-YuE2音乐模型加载",
@@ -96,6 +97,10 @@ CUSTOM_DISPLAY_NAMES = {
     "CJMusicStyleReplacer": "Luy-风格标签替换",
     "CJMusicStylePreset": "Luy-预制风格标签",
     "ImageGridCrop": "Luy-图片网格裁切",
+    "ImageLeftRightSwap": "Luy-图片左右互换(中线黑条)",
+    "ImageTileSplit": "Luy-图片分块裁切",
+    "ImageRegionPaste": "Luy-区域贴回原图（羽化）",
+    "ImageTileMerge": "Luy-图片分块合并",
 }
 
 # 获取当前文件所在目录（你的CJ-Nodes目录）

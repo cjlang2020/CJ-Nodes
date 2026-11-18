@@ -16,7 +16,8 @@ except ImportError:
 class MaskedImage2Png(BaseNode):
     """
     输入一张图片和一个遮罩，输出仅保留遮罩区域的图片
-    （可选择保留透明通道或使用黑色背景，尺寸为遮罩实际大小）
+    （可选择保留透明通道或使用黑色背景）；遮罩为多帧时取整批
+    联合边界框统一裁剪，保证所有帧输出同尺寸
     """
     def __init__(self):
         pass
@@ -62,44 +63,45 @@ class MaskedImage2Png(BaseNode):
         mask_3ch = mask.unsqueeze(-1).repeat(1, 1, 1, 3).to(device)  # [batch, h, w, 3]
         masked_rgb = image * mask_3ch  # 遮罩区域保留原图颜色，其他区域为0（黑色）
 
-        # 处理每个批次，裁剪到遮罩实际大小
         batch_size = mask.shape[0]
         result_images = []
 
+        # 先求整批遮罩的联合边界框：视频里人物移动会导致每帧各自裁剪的尺寸不同，
+        # torch.cat 无法拼接尺寸不一的帧；统一用联合框裁剪保证所有帧同尺寸
+        boxes = []
         for b in range(batch_size):
-            current_mask = mask[b]
-            current_rgb = masked_rgb[b]  # [h, w, 3]
+            non_zero = torch.nonzero(mask[b] > 0.5)  # 值>0.5视为有效
+            if non_zero.numel() > 0:
+                boxes.append((non_zero.min(dim=0).values, non_zero.max(dim=0).values))
 
-            # 找到遮罩有效区域（值>0.5视为有效）
-            non_zero = torch.nonzero(current_mask > 0.5)
-            if non_zero.numel() == 0:
-                # 无有效遮罩区域，返回1x1的空图像
-                channels = 4 if keep_alpha else 3
+        if not boxes:
+            # 整批都无有效遮罩区域，每帧返回1x1空图像
+            channels = 4 if keep_alpha else 3
+            for b in range(batch_size):
                 empty = torch.zeros((1, 1, channels), device=device)
-                result_images.append(empty.unsqueeze(0))  # 保持批次维度
-                continue
-
-            # 计算遮罩有效区域的边界框
-            min_y, min_x = non_zero.min(dim=0).values
-            max_y, max_x = non_zero.max(dim=0).values
+                result_images.append(empty.unsqueeze(0))
+        else:
+            mins = torch.stack([b[0] for b in boxes]).min(dim=0).values
+            maxs = torch.stack([b[1] for b in boxes]).max(dim=0).values
             # 转换为整数坐标（确保切片正确）
-            min_y, min_x = int(min_y), int(min_x)
-            max_y, max_x = int(max_y), int(max_x)
+            min_y, min_x = int(mins[0]), int(mins[1])
+            max_y, max_x = int(maxs[0]), int(maxs[1])
 
-            # 裁剪RGB通道到遮罩实际区域
-            cropped_rgb = current_rgb[min_y:max_y+1, min_x:max_x+1, :]  # [h_crop, w_crop, 3]
+            for b in range(batch_size):
+                current_rgb = masked_rgb[b]  # [h, w, 3]
+                # 用同一联合框裁剪，保证批次内所有帧尺寸一致
+                cropped_rgb = current_rgb[min_y:max_y+1, min_x:max_x+1, :]
 
-            if keep_alpha:
-                # 裁剪Alpha通道并合并（非遮罩区域透明）
-                current_alpha = mask[b].unsqueeze(-1)  # [h, w, 1]
-                cropped_alpha = current_alpha[min_y:max_y+1, min_x:max_x+1, :]  # [h_crop, w_crop, 1]
-                result = torch.cat([cropped_rgb, cropped_alpha], dim=-1)  # [h_crop, w_crop, 4]
-            else:
-                # 不保留Alpha通道（非遮罩区域已为黑色）
-                result = cropped_rgb  # [h_crop, w_crop, 3]
+                if keep_alpha:
+                    # 裁剪Alpha通道并合并（非遮罩区域透明）
+                    current_alpha = mask[b].unsqueeze(-1)  # [h, w, 1]
+                    cropped_alpha = current_alpha[min_y:max_y+1, min_x:max_x+1, :]  # [h_crop, w_crop, 1]
+                    result = torch.cat([cropped_rgb, cropped_alpha], dim=-1)  # [h_crop, w_crop, 4]
+                else:
+                    # 不保留Alpha通道（非遮罩区域已为黑色）
+                    result = cropped_rgb  # [h_crop, w_crop, 3]
 
-            # 添加批次维度
-            result_images.append(result.unsqueeze(0))
+                result_images.append(result.unsqueeze(0))
 
         # 合并所有批次结果
         final_result = torch.cat(result_images, dim=0)
